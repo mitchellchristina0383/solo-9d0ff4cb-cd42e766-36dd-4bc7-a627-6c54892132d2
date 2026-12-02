@@ -1,0 +1,68 @@
+=== E2E prefetch verification against http://127.0.0.1:8000 ===
+  [PASS] GET /healthz 200 — {"status":"ok"}
+  image: {'backend': 'InstrumentedBackend', 'source': 'file:/workspace/sample-images/sample-disk.img', 'path': '/workspace/sample-images/sample-disk.img', 'read_only': True, 'block_size': 4096, 'block_count': 32, 'size_bytes': 131072, 'disk_reads': 0, 'image_path_env': '/workspace/sample-images/sample-disk.img'}
+  [PASS] block size 4096
+  [PASS] 32 blocks
+  [PASS] read-only reported
+
+--- 场景 A：顺序取块 + 预读复用（不重复读盘） ---
+  next#0 -> index=0 served_from=demand reads=3
+  [PASS] first block is demand read
+  [PASS] content encodes block 0
+  after settle: pointer=1 reads=3 ready=[1, 2] inflight=[]
+  [PASS] prefetch 1,2 issued after block 0 — reads=3
+  [PASS] window occupancy == 2
+  next#1 -> index=1 served_from=prefetch-ready reused=True reads=4
+  [PASS] block 1 served from prefetch
+  [PASS] block 1 content correct
+  [PASS] only one new read (block 3) after consuming 1 — reads=4
+  next#2 -> index=2 served_from=prefetch-ready reused=True
+  [PASS] block 2 served ready from prefetch — prefetch-ready
+  [PASS] block 2 content correct
+  [PASS] reads reached exactly 5 (blocks 0..4 once) — reads=5
+  next#3 -> index=3 served_from=prefetch-ready reused=True
+  [PASS] block 3 content correct
+  [PASS] block 3 reused from prefetch
+  read-log blocks: [0, 1, 2, 3, 4, 5]
+  [PASS] each block read at most once so far — [0, 1, 2, 3, 4, 5]
+
+--- 场景 B：暂停一笔预读 -> 跳到旧范围外 -> 首块先于旧预读完成取到 ---
+  arm pause target=1: {'armed': True, 'target_block': 1, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None}
+  [PASS] gate armed
+  [PASS] block 0 consumed
+  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 2.8}
+  paused state: inflight=[1] ready=[2] reads=3
+  [PASS] block 1 in flight
+  [PASS] block 2 completed ready
+  [PASS] re-arm while paused -> 409 — 409
+  seek ->16: retained=[] discarded=[1, 2] started=[16, 17]
+  [PASS] old window blocks discarded — {'pointer_before': 1, 'pointer_after': 16, 'retained_blocks': [], 'discarded_blocks': [1, 2], 'started_prefetch': [16, 17]}
+  [PASS] no retention outside new window
+  [PASS] new window prefetches started — {'pointer_before': 1, 'pointer_after': 16, 'retained_blocks': [], 'discarded_blocks': [1, 2], 'started_prefetch': [16, 17]}
+  [PASS] old prefetch still paused before new fetch
+  next after jump -> index=16 served_from=prefetch-ready in 2.0 ms reads=6
+  [PASS] new first block is 16
+  [PASS] block 16 content correct
+  [PASS] new first block reused/coalesced
+  [PASS] served within 5s while old hold alive — 0.002s
+  [PASS] old prefetch still paused when new block returned — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 16.3}
+  release: {'released': True, 'released_block': 1, 'gate': {'armed': False, 'target_block': None, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None, 'last_released_block': 1}}
+  [PASS] release returned block 1
+  [PASS] late result of block 1 discarded once
+  final: pointer=17 reads=6 late_discarded=1 dropped_ready=1 window=[17, 18]
+  [PASS] block 2 ready-result dropped at seek
+  [PASS] window occupancy <= 2
+  [PASS] pointer advanced to 17
+  per-block read counts: {0: 1, 1: 1, 2: 1, 16: 1, 17: 1, 18: 1}
+  [PASS] block 0 read exactly once — count=1
+  [PASS] block 1 read exactly once — count=1
+  [PASS] block 2 read exactly once — count=1
+  [PASS] block 16 read exactly once — count=1
+  [PASS] block 17 read exactly once — count=1
+
+--- 场景 C：控制台与文档可访问 ---
+  [PASS] GET / (console) 200
+  [PASS] GET /docs 200
+  [PASS] GET /openapi.json 200
+
+=== ALL 45 CHECKS PASSED ===

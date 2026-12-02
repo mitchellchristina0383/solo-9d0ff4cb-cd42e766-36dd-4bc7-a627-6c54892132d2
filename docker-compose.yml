@@ -1,0 +1,29 @@
+services:
+  prefetch-api:
+    build: .
+    image: gsb-prefetch-api:1.0.0
+    container_name: gsb-prefetch-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Local read-only disk image shipped in sample-images/ (same
+      # deterministic pattern as the built-in in-memory sample).
+      IMAGE_PATH: /data/images/sample-disk.img
+      SAMPLE_BLOCKS: "32"
+      # Set GATE_HOLD_TIMEOUT_SECONDS to a small value if you want a
+      # forgotten pause to auto-release (default 60s safety valve).
+      GATE_HOLD_TIMEOUT_SECONDS: "60"
+    volumes:
+      # Mount the image directory read-only into the container.
+      - ./sample-images:/data/images:ro
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; r=urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 2s

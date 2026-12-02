@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>盘镜像预读控制台 · FastAPI</title>
+<style>
+  :root {
+    --bg: #0f1420; --panel: #171e2e; --panel2: #1e2740; --line: #2b3650;
+    --txt: #e6ebf5; --muted: #93a0bb; --accent: #5b9dff; --ok: #3ecf8e;
+    --warn: #ffb454; --bad: #ff6b6b; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--txt);
+        font: 14px/1.55 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex;
+           align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; margin: 0; }
+  header a { color: var(--accent); text-decoration: none; }
+  header a:hover { text-decoration: underline; }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 24px 60px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); font-weight: 600;
+             letter-spacing: .04em; text-transform: uppercase; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 10px; }
+  .row:last-child { margin-bottom: 0; }
+  button { background: var(--accent); color: #08111f; border: 0; border-radius: 8px;
+           padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer; }
+  button.secondary { background: var(--panel2); color: var(--txt); border: 1px solid var(--line); }
+  button.warn { background: var(--warn); }
+  button.ok { background: var(--ok); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=number] { background: var(--bg); border: 1px solid var(--line); color: var(--txt);
+           border-radius: 8px; padding: 8px 10px; width: 110px; font-family: var(--mono); font-size: 13px; }
+  label { color: var(--muted); font-size: 13px; }
+  .stat { display: flex; justify-content: space-between; gap: 12px; padding: 5px 0;
+          border-bottom: 1px dashed var(--line); font-size: 13px; }
+  .stat:last-child { border-bottom: 0; }
+  .stat .k { color: var(--muted); }
+  .stat .v { font-family: var(--mono); text-align: right; word-break: break-all; }
+  .big { font-size: 30px; font-family: var(--mono); color: var(--accent); font-weight: 700; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px;
+           font-family: var(--mono); border: 1px solid var(--line); }
+  .badge.ok { color: var(--ok); border-color: rgba(62,207,142,.5); }
+  .badge.warn { color: var(--warn); border-color: rgba(255,180,84,.5); }
+  .badge.bad { color: var(--bad); border-color: rgba(255,107,107,.5); }
+  .badge.muted { color: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--panel); }
+  .logbox { max-height: 260px; overflow: auto; }
+  pre.out { background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+            padding: 10px 12px; font-family: var(--mono); font-size: 12px; overflow: auto;
+            max-height: 240px; white-space: pre-wrap; word-break: break-all; margin: 8px 0 0; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .pill-row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill { font-family: var(--mono); font-size: 12px; background: var(--panel2);
+          border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; }
+  .pill.ready { color: var(--ok); border-color: rgba(62,207,142,.4); }
+  .pill.flight { color: var(--warn); border-color: rgba(255,180,84,.4); }
+  #toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px; background: var(--panel2);
+           border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; font-size: 13px;
+           box-shadow: 0 10px 30px rgba(0,0,0,.45); display: none; z-index: 10; }
+  #toast.err { border-color: var(--bad); }
+  .mono { font-family: var(--mono); }
+  a.btnlink { display:inline-block; background: var(--panel2); border:1px solid var(--line);
+              color: var(--txt); border-radius: 8px; padding: 8px 14px; font-size: 13px;
+              font-weight: 600; text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>盘镜像顺序校验 · 预读 API 控制台</h1>
+  <a href="/docs" target="_blank">打开 /docs (Swagger)</a>
+  <a href="/redoc" target="_blank">/redoc</a>
+  <a class="btnlink" href="/v1/status" target="_blank">/v1/status</a>
+  <span style="flex:1"></span>
+  <label><input type="checkbox" id="auto" checked /> 每秒自动刷新</label>
+</header>
+
+<div class="wrap">
+  <div class="grid">
+    <!-- 读盘计数 -->
+    <section class="card">
+      <h2>实际读盘次数</h2>
+      <div style="display:flex; align-items:baseline; gap:12px;">
+        <div class="big" id="diskReads">–</div>
+        <div class="hint">次 4 KiB 块读（引擎按块合并，重复取用不重复读盘）</div>
+      </div>
+      <div class="stat"><span class="k">已消费块</span><span class="v" id="consumed">–</span></div>
+      <div class="stat"><span class="k">晚到丢弃</span><span class="v" id="lateDiscarded">–</span></div>
+      <div class="stat"><span class="k">就绪即弃</span><span class="v" id="droppedReady">–</span></div>
+      <div class="stat"><span class="k">预读峰值占用</span><span class="v" id="maxOcc">–</span></div>
+      <div class="row" style="margin-top:12px;">
+        <button class="secondary" onclick="resetSession()">重置会话</button>
+        <button class="secondary" onclick="refresh()">立即刷新</button>
+      </div>
+    </section>
+
+    <!-- 读点与窗口 -->
+    <section class="card">
+      <h2>读点与两块预读窗口</h2>
+      <div class="stat"><span class="k">当前读点 pointer</span><span class="v" id="pointer">–</span></div>
+      <div class="stat"><span class="k">镜像块数 / 大小</span><span class="v" id="imageInfo">–</span></div>
+      <div class="stat"><span class="k">EOF</span><span class="v" id="eof">–</span></div>
+      <div class="stat"><span class="k">窗口占用 (在途+就绪 ≤ 2)</span><span class="v" id="activeCount">–</span></div>
+      <div class="stat"><span class="k">已读好 ready</span><span class="v pill-row" id="readyBlocks"></span></div>
+      <div class="stat"><span class="k">在途 in-flight</span><span class="v pill-row" id="flightBlocks"></span></div>
+      <div class="stat"><span class="k">范围外仍在途(孤儿)</span><span class="v pill-row" id="orphans"></span></div>
+      <div class="stat"><span class="k">镜像后端</span><span class="v" id="backend">–</span></div>
+    </section>
+
+    <!-- 闸门 -->
+    <section class="card">
+      <h2>内置样例闸门（暂停 / 放行一笔预读）</h2>
+      <div class="row">
+        <span id="gateBadge" class="badge muted">闸门空闲</span>
+        <span class="hint" id="gateDetail"></span>
+      </div>
+      <div class="row">
+        <label>指定块（可空）</label>
+        <input type="number" id="pauseBlock" min="0" placeholder="下一笔" />
+        <button class="warn" onclick="pausePrefetch()">暂停预读</button>
+        <button class="ok" onclick="releasePrefetch()">放行</button>
+      </div>
+      <p class="hint">武装后，下一笔预读块读会停在闸门处（ Demand 取块不受影响）；
+        放行后该笔读完成，若已跳读出范围则结果被丢弃。</p>
+    </section>
+
+    <!-- 校验器操作 -->
+    <section class="card">
+      <h2>校验器操作</h2>
+      <div class="row">
+        <button onclick="nextBlock()" style="font-size:14px; padding:10px 20px;">取一块 4 KiB（next）</button>
+      </div>
+      <div class="row">
+        <label>跳转到块</label>
+        <input type="number" id="seekBlock" min="0" placeholder="例如 16" />
+        <button class="secondary" onclick="seekTo()">seek 跳读</button>
+      </div>
+      <div id="blockOut"><pre class="out">点击“取一块”查看返回块：来源（预读复用 / 在途合并 / 按需读盘）、SHA-256 与内容预览。</pre></div>
+    </section>
+
+    <!-- 读盘日志 -->
+    <section class="card" style="grid-column: 1 / -1;">
+      <h2>实际读盘记录（最近 30 笔）</h2>
+      <div class="logbox">
+        <table>
+          <thead><tr><th>#</th><th>块</th><th>类型</th><th>状态</th><th>被闸门暂停</th><th>耗时 ms</th></tr></thead>
+          <tbody id="logBody"><tr><td colspan="6" class="hint">暂无记录</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let lastBlock = null;
+
+function toast(msg, isErr) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = isErr ? 'err' : '';
+  t.style.display = 'block';
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => { t.style.display = 'none'; }, 4200);
+}
+
+async function api(path, opts) {
+  const resp = await fetch(path, opts);
+  let body = null;
+  try { body = await resp.json(); } catch (e) { /* non-json */ }
+  if (!resp.ok) {
+    const detail = body && body.detail ? (typeof body.detail === 'string' ? body.detail
+      : JSON.stringify(body.detail)) : resp.statusText;
+    throw new Error(detail);
+  }
+  return body;
+}
+
+function pills(arr, cls) {
+  if (!arr || !arr.length) return '<span class="hint">–</span>';
+  return arr.map(i => `<span class="pill ${cls || ''}">${i}</span>`).join('');
+}
+
+function hexPreview(b64, n) {
+  const bin = atob(b64.slice(0, Math.ceil(n / 4) * 4));
+  let hex = '';
+  for (let i = 0; i < Math.min(n, bin.length); i++) {
+    hex += bin.charCodeAt(i).toString(16).padStart(2, '0') + ' ';
+  }
+  return hex.trim();
+}
+
+async function refresh() {
+  try {
+    const s = await api('/v1/status?log_limit=30');
+    $('diskReads').textContent = s.counters.disk_reads;
+    $('consumed').textContent = s.counters.consumed_blocks;
+    $('lateDiscarded').textContent = s.counters.late_discarded_results;
+    $('droppedReady').textContent = s.counters.dropped_ready_blocks;
+    $('maxOcc').textContent = `${s.prefetch.max_occupancy_observed} / ${s.prefetch.capacity}`;
+    $('pointer').textContent = `${s.pointer} （下一块）`;
+    $('imageInfo').textContent = `${s.block_count} 块 · ${(s.block_count*s.block_size/1024).toFixed(0)} KiB · ${s.image.source}`;
+    $('eof').innerHTML = s.eof ? '<span class="badge bad">EOF</span>' : '<span class="badge ok">正常</span>';
+    $('activeCount').innerHTML = `${s.prefetch.active_count} / ${s.prefetch.capacity}`;
+    $('readyBlocks').innerHTML = pills(s.prefetch.ready_blocks, 'ready');
+    $('flightBlocks').innerHTML = pills(s.prefetch.in_flight_blocks, 'flight');
+    $('orphans').innerHTML = pills(s.orphans_in_flight, 'flight');
+    $('backend').textContent = `${s.image.backend} · read_only=${s.image.read_only}`;
+
+    const g = s.gate || {};
+    const badge = $('gateBadge');
+    if (g.paused) { badge.className = 'badge warn'; badge.textContent = `已暂停 块 ${g.paused_block}`; }
+    else if (g.armed) { badge.className = 'badge warn'; badge.textContent = `已武装（等待块 ${g.target_block ?? '下一笔'}）`; }
+    else { badge.className = 'badge muted'; badge.textContent = '闸门空闲'; }
+    $('gateDetail').textContent = g.hold_age_ms != null ? `已等待 ${g.hold_age_ms} ms` : '';
+
+    const rows = (s.read_log || []).map(r => `<tr>
+      <td>${r.seq}</td><td>${r.block}</td>
+      <td>${r.kind === 'prefetch' ? '预读' : '按需'}</td>
+      <td>${r.status}${r.hold_timeout ? ' (超时放行)' : ''}</td>
+      <td>${r.held ? '是' : '否'}</td>
+      <td>${r.duration_ms ?? '…'}</td></tr>`).join('');
+    $('logBody').innerHTML = rows || '<tr><td colspan="6" class="hint">暂无记录</td></tr>';
+  } catch (e) { /* polling errors are non-fatal */ }
+}
+
+async function nextBlock() {
+  try {
+    const r = await api('/v1/blocks/next', { method: 'POST' });
+    lastBlock = r;
+    const srcCls = r.reused_prefetch ? 'ok' : 'bad';
+    $('blockOut').innerHTML = `<pre class="out">块索引: ${r.block_index}
+来源: <span class="badge ${srcCls}">${r.served_from}</span>  reused_prefetch=${r.reused_prefetch}
+读点: ${r.pointer_before} → ${r.pointer_after}
+SHA-256: ${r.sha256}
+前 64 字节(hex): ${hexPreview(r.data_b64, 64)}
+本次后读盘次数: ${r.disk_reads}
+调度新预读: [${(r.schedule_started||[]).join(', ')}]</pre>`;
+    toast(`已取块 ${r.block_index}（${r.served_from}），读盘累计 ${r.disk_reads}`);
+    await refresh();
+  } catch (e) { toast('取块失败: ' + e.message, true); }
+}
+
+async function seekTo() {
+  const v = parseInt($('seekBlock').value, 10);
+  if (!Number.isInteger(v) || v < 0) { toast('请输入非负块号', true); return; }
+  try {
+    const r = await api('/v1/seek', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ block: v }),
+    });
+    $('blockOut').innerHTML = `<pre class="out">跳读: ${r.seek.pointer_before} → ${r.seek.pointer_after}
+保留新范围内预读: [${r.seek.retained_blocks.join(', ')}]
+放弃范围外预读:   [${r.seek.discarded_blocks.join(', ')}]
+新启动预读:       [${r.seek.started_prefetch.join(', ')}]
+当前读盘次数: ${r.disk_reads}</pre>`;
+    toast(`已跳到块 ${v}：保留 [${r.seek.retained_blocks}]，丢弃 [${r.seek.discarded_blocks}]`);
+    await refresh();
+  } catch (e) { toast('跳转失败: ' + e.message, true); }
+}
+
+async function pausePrefetch() {
+  const raw = $('pauseBlock').value;
+  const body = raw === '' ? {} : { block: parseInt(raw, 10) };
+  try {
+    const r = await api('/v1/control/pause', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    toast(`闸门已武装：${r.gate.armed ? '等待下一笔预读' : JSON.stringify(r.gate)}`);
+    await refresh();
+  } catch (e) { toast('暂停失败: ' + e.message, true); }
+}
+
+async function releasePrefetch() {
+  try {
+    const r = await api('/v1/control/release', { method: 'POST' });
+    toast(r.released ? `已放行块 ${r.released_block} 的预读` : '当前没有被暂停的预读');
+    await refresh();
+  } catch (e) { toast('放行失败: ' + e.message, true); }
+}
+
+async function resetSession() {
+  try {
+    await api('/v1/reset', { method: 'POST' });
+    $('blockOut').innerHTML = '<pre class="out">会话已重置：读点归 0，预读与读盘计数清零。</pre>';
+    toast('会话已重置');
+    await refresh();
+  } catch (e) { toast('重置失败: ' + e.message, true); }
+}
+
+setInterval(() => { if ($('auto').checked) refresh(); }, 1000);
+refresh();
+</script>
+</body>
+</html>
