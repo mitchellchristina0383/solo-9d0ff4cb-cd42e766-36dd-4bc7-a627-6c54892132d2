@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from app.blocks import InstrumentedBackend, FileSource, decode_block_index
+from app.blocks import InstrumentedBackend, FileSource, block_pattern, decode_block_index
 from app.engine import ImageEOFError, PrefetchEngine
 
 from tests.helpers import ScriptedBackend, wait_until
@@ -155,8 +155,9 @@ def test_jump_outside_old_range_serves_first_block_before_old_prefetch_finishes(
     try:
         r0 = engine.next_block()
         assert r0["index"] == 0
+        # Blocks 1 and 2 are merged into one file read; the hold on the
+        # first block keeps that single read in flight for both entries.
         assert backend.wait_entered(1)
-        assert backend.wait_entered(2)
 
         snap = engine.snapshot()
         assert set(snap["prefetch"]["in_flight_blocks"]) == {1, 2}
@@ -256,5 +257,184 @@ def test_engine_works_against_real_readonly_file_image():
         assert decode_block_index(r20["data"]) == 20
         assert r20["served_from"].startswith("prefetch")
         assert backend.read_count() <= 8  # only the small sliding window
+    finally:
+        engine.shutdown()
+
+
+# ----------------------------------------------------------------------
+# Merged adjacent reads
+# ----------------------------------------------------------------------
+
+
+def test_adjacent_window_blocks_share_one_file_read_but_two_entries():
+    engine, backend = make_engine(8)
+    try:
+        r0 = engine.next_block()
+        assert r0["index"] == 0
+        engine.wait_idle(2)
+        # Blocks 1 and 2, both newly needed, went out as one file read.
+        assert backend.calls == [((0,), "demand"), ((1, 2), "prefetch")]
+        snap = engine.snapshot()
+        assert snap["prefetch"]["active_count"] == 2
+        assert snap["prefetch"]["ready_blocks"] == [1, 2]
+        assert snap["counters"]["file_reads"] == 2
+        assert snap["counters"]["block_reads"] == 3
+        assert snap["counters"]["coalesced_file_reads"] == 1
+
+        # Consumption still delivers exactly one 4 KiB block per call.
+        r1 = engine.next_block()
+        assert r1["index"] == 1
+        assert r1["coalesced_read"] is True
+        assert len(r1["data"]) == 4096
+        assert decode_block_index(r1["data"]) == 1
+        assert r1["served_from"] == "prefetch-ready"
+
+        r2 = engine.next_block()
+        assert r2["index"] == 2
+        assert len(r2["data"]) == 4096
+        assert decode_block_index(r2["data"]) == 2
+    finally:
+        engine.shutdown()
+
+
+def test_gate_hold_on_one_block_does_not_block_its_neighbour():
+    from app.gate import PrefetchGate
+
+    gate = PrefetchGate()
+    backend = ScriptedBackend(block_count=8, gate=gate)
+    engine = PrefetchEngine(backend)
+    try:
+        gate.arm(2)  # a real prefetch hold on the second window block
+        engine.next_block()  # block 0 demand; window starts at 1
+
+        # Both blocks were read; block 1 completed while block 2 is held.
+        assert wait_until(lambda: 1 in engine.snapshot()["prefetch"]["ready_blocks"])
+        snap = engine.snapshot()
+        assert snap["prefetch"]["ready_blocks"] == [1]
+        assert snap["prefetch"]["in_flight_blocks"] == [2]
+        assert gate.status()["paused_block"] == 2
+        # The pair was split rather than merged, so the hold only delayed
+        # block 2's own read.
+        assert backend.calls[1:] == [((1,), "prefetch"), ((2,), "prefetch")]
+
+        # Block 1 is delivered while block 2 is still held.
+        r1 = engine.next_block()
+        assert r1["index"] == 1
+        assert r1["served_from"] == "prefetch-ready"
+        assert gate.status()["paused_block"] == 2
+
+        gate.release()
+        engine.wait_idle(2)
+        assert decode_block_index(engine.next_block()["data"]) == 2
+    finally:
+        gate.release()
+        engine.shutdown()
+
+
+def test_short_merged_read_delivers_complete_block_and_backfills_tail():
+    engine, backend = make_engine(8)
+    # First 4096-byte delivery for the pair (1,2) only: block 1 complete,
+    # block 2 missing and re-read on its own.
+    backend.short_reads[1] = 4096
+    try:
+        engine.next_block()
+        assert wait_until(lambda: 1 in engine.snapshot()["prefetch"]["ready_blocks"])
+        # Block 1 is delivered even though the merged call was short.
+        snap = engine.snapshot()
+        assert 1 in snap["prefetch"]["ready_blocks"]
+
+        # The tail (block 2) is re-read; block 1 is not read again.
+        assert wait_until(lambda: 2 in engine.snapshot()["prefetch"]["ready_blocks"])
+        assert backend.read_indices().count(1) == 1
+        assert backend.read_indices().count(2) == 2  # merged call + backfill
+        assert backend.calls[1] == ((1, 2), "prefetch")
+
+        r1 = engine.next_block()
+        assert r1["index"] == 1
+        assert r1["coalesced_read"] is True
+        assert decode_block_index(r1["data"]) == 1
+        r2 = engine.next_block()
+        assert r2["index"] == 2
+        assert decode_block_index(r2["data"]) == 2
+    finally:
+        engine.shutdown()
+
+
+def test_failed_merged_call_splits_and_only_failing_block_is_reported():
+    engine, backend = make_engine(8)
+    backend.fail_merged.add(1)  # the (1, 2) call raises
+    backend.fail_single.add(2)  # block 2's own read then fails
+    try:
+        engine.next_block()
+        assert wait_until(
+            lambda: engine.snapshot()["prefetch"]["ready_blocks"] == [1]
+        )
+        snap = engine.snapshot()
+        assert snap["prefetch"]["ready_blocks"] == [1]
+        assert snap["prefetch"]["failed_blocks"] == [2]
+
+        assert decode_block_index(engine.next_block()["data"]) == 1
+
+        # Block 2 fails; the read point does not move.
+        from app.engine import BlockReadError
+
+        with pytest.raises(BlockReadError) as excinfo:
+            engine.next_block()
+        assert excinfo.value.index == 2
+        assert engine.snapshot()["pointer"] == 2
+    finally:
+        engine.shutdown()
+
+
+def test_seek_away_discards_late_merged_result_without_backfill():
+    engine, backend = make_engine(16)
+    hold1, entered1 = backend.hold(1)
+    backend.short_reads[1] = 4096  # merged (1,2) is short once block 1 returns
+    try:
+        engine.next_block()  # demand 0; merged 1+2 starts and is held
+        assert backend.wait_entered(1)
+
+        info = engine.seek(8)
+        assert info["discarded_blocks"] == [1, 2]
+        assert info["started_prefetch"] == [8, 9]
+
+        # New window first block is available while the old read is held.
+        r8 = engine.next_block()
+        assert r8["index"] == 8
+        assert not hold1.is_set()
+
+        hold1.set()
+        engine.wait_idle(3, include_orphans=True)
+        assert wait_until(lambda: engine.late_discarded == 1, timeout=3)
+        snap = engine.snapshot()
+        # Block 1's late (complete) bytes were discarded exactly once.
+        assert snap["counters"]["late_discarded_results"] == 1
+        # Block 2 was abandoned before its bytes arrived: no result and no
+        # backfill read for it.
+        assert backend.read_indices().count(2) == 1
+        assert 2 not in snap["prefetch"]["ready_blocks"]
+        assert snap["orphans_in_flight"] == []
+    finally:
+        backend.release_all()
+        engine.shutdown()
+
+
+def test_last_partial_block_is_read_to_image_length_and_zero_padded(tmp_path):
+    from app.blocks import BLOCK_SIZE, FileSource, InstrumentedBackend
+
+    path = tmp_path / "partial.img"
+    raw = block_pattern(0) + block_pattern(1) + block_pattern(2)[:1000]
+    path.write_bytes(raw)
+    backend = InstrumentedBackend(FileSource(path))
+    engine = PrefetchEngine(backend)
+    try:
+        r0 = engine.next_block()
+        engine.wait_idle(2)
+        assert decode_block_index(r0["data"]) == 0
+        assert decode_block_index(engine.next_block()["data"]) == 1
+        tail = engine.next_block()
+        assert decode_block_index(tail["data"]) == 2
+        assert len(tail["data"]) == BLOCK_SIZE
+        assert tail["data"][1000:] == b"\x00" * (BLOCK_SIZE - 1000)
     finally:
         engine.shutdown()

@@ -1,6 +1,6 @@
-=== E2E prefetch verification against http://127.0.0.1:8000 ===
+=== E2E prefetch verification against http://127.0.0.1:8010 ===
   [PASS] GET /healthz 200 — {"status":"ok"}
-  image: {'backend': 'InstrumentedBackend', 'source': 'file:/workspace/sample-images/sample-disk.img', 'path': '/workspace/sample-images/sample-disk.img', 'read_only': True, 'block_size': 4096, 'block_count': 32, 'size_bytes': 131072, 'disk_reads': 0, 'image_path_env': '/workspace/sample-images/sample-disk.img'}
+  image: {'backend': 'InstrumentedBackend', 'source': 'file:/workspace/sample-images/sample-disk.img', 'path': '/workspace/sample-images/sample-disk.img', 'read_only': True, 'block_size': 4096, 'block_count': 32, 'size_bytes': 131072, 'padded_bytes': 131072, 'disk_reads': 0, 'file_reads': 0, 'image_path_env': '/workspace/sample-images/sample-disk.img'}
   [PASS] block size 4096
   [PASS] 32 blocks
   [PASS] read-only reported
@@ -25,12 +25,14 @@
   [PASS] block 3 reused from prefetch
   read-log blocks: [0, 1, 2, 3, 4, 5]
   [PASS] each block read at most once so far — [0, 1, 2, 3, 4, 5]
+  [PASS] merged pair read counted as one file read — file_reads=5 block_reads=6
+  [PASS] adjacent blocks 1+2 shared one file read — [{'seq': 5, 'file_read': 5, 'block': 5, 'blocks': [5], 'count': 1, 'kind': 'prefetch', 'merged': False, 'source_kind': 'prefetch', 'status': 'done', 'held': False, 'hold_timeout': False, 'delivered_bytes': 4096, 'duration_ms': 0.022, 'ts': 1796249862.041}, {'seq': 4, 'file_read': 4, 'block': 4, 'blocks': [4], 'count': 1, 'kind': 'prefetch', 'merged': False, 'source_kind': 'prefetch', 'status': 'done', 'held': False, 'hold_timeout': False, 'delivered_bytes': 4096, 'duration_ms': 0.024, 'ts': 1796249862.034}, {'seq': 3, 'file_read': 3, 'block': 3, 'blocks': [3], 'count': 1, 'kind': 'prefetch', 'merged': False, 'source_kind': 'prefetch', 'status': 'done', 'held': False, 'hold_timeout': False, 'delivered_bytes': 4096, 'duration_ms': 0.016, 'ts': 1796249862.027}, {'seq': 2, 'file_read': 2, 'block': 1, 'blocks': [1, 2], 'count': 2, 'kind': 'coalesced', 'merged': True, 'source_kind': 'prefetch', 'status': 'done', 'held': False, 'hold_timeout': False, 'delivered_bytes': 8192, 'duration_ms': 0.025, 'ts': 1796249862.018}, {'seq': 1, 'file_read': 1, 'block': 0, 'blocks': [0], 'count': 1, 'kind': 'demand', 'merged': False, 'source_kind': 'demand', 'status': 'done', 'held': False, 'hold_timeout': False, 'delivered_bytes': 4096, 'duration_ms': 0.073, 'ts': 1796249862.017}]
 
 --- 场景 B：暂停一笔预读 -> 跳到旧范围外 -> 首块先于旧预读完成取到 ---
   arm pause target=1: {'armed': True, 'target_block': 1, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None}
   [PASS] gate armed
   [PASS] block 0 consumed
-  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 2.8}
+  [PASS] block 1 prefetch is paused — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 3.2}
   paused state: inflight=[1] ready=[2] reads=3
   [PASS] block 1 in flight
   [PASS] block 2 completed ready
@@ -40,13 +42,13 @@
   [PASS] no retention outside new window
   [PASS] new window prefetches started — {'pointer_before': 1, 'pointer_after': 16, 'retained_blocks': [], 'discarded_blocks': [1, 2], 'started_prefetch': [16, 17]}
   [PASS] old prefetch still paused before new fetch
-  next after jump -> index=16 served_from=prefetch-ready in 2.0 ms reads=6
+  next after jump -> index=16 served_from=prefetch-ready in 2.2 ms reads=6
   [PASS] new first block is 16
   [PASS] block 16 content correct
   [PASS] new first block reused/coalesced
   [PASS] served within 5s while old hold alive — 0.002s
-  [PASS] old prefetch still paused when new block returned — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 16.3}
-  release: {'released': True, 'released_block': 1, 'gate': {'armed': False, 'target_block': None, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None, 'last_released_block': 1}}
+  [PASS] old prefetch still paused when new block returned — {'available': True, 'armed': False, 'target_block': None, 'paused': True, 'paused_block': 1, 'hold_seq': 1, 'hold_age_ms': 17.2}
+  release: {'released': True, 'released_block': 1, 'counters': {'disk_reads': 6, 'block_reads': 6, 'file_reads': 5, 'coalesced_file_reads': 1}, 'gate': {'armed': False, 'target_block': None, 'paused': False, 'paused_block': None, 'hold_seq': None, 'hold_age_ms': None, 'last_released_block': 1}}
   [PASS] release returned block 1
   [PASS] late result of block 1 discarded once
   final: pointer=17 reads=6 late_discarded=1 dropped_ready=1 window=[17, 18]
@@ -60,9 +62,22 @@
   [PASS] block 16 read exactly once — count=1
   [PASS] block 17 read exactly once — count=1
 
---- 场景 C：控制台与文档可访问 ---
+--- 场景 C：合读短读与跳读交错（本地受控后端，进程内） ---
+  [PASS] short merged call delivers the complete first block — {'active_count': 2, 'active_blocks': [1, 2], 'ready_blocks': [1], 'in_flight_blocks': [2], 'failed_blocks': [], 'max_occupancy_observed': 2, 'capacity': 2}
+  [PASS] only the missing tail is re-read — reads=[0, 1, 2, 2]
+  [PASS] seek abandons the short-read tail — [1, 2]
+  [PASS] seek backfills nothing for the abandoned tail — reads=[0, 1, 2, 2, 8, 9]
+  [PASS] new window first block served while old tail is held
+  [PASS] consumption still returns exactly 4 KiB
+  [PASS] late short-read tail discarded exactly once — {'consumed_blocks': 2, 'disk_reads': 7, 'block_reads': 7, 'file_reads': 5, 'coalesced_file_reads': 2, 'failed_blocks': 0, 'late_discarded_results': 1, 'dropped_ready_blocks': 1}
+  [PASS] abandoned block never triggers a补读 — reads=[0, 1, 2, 2, 8, 9, 10]
+  [PASS] seek back retains the just-read block — [2]
+  [PASS] interleaved seek did not duplicate a completed block — [((0,), 'demand'), ((1, 2), 'prefetch'), ((2,), 'prefetch'), ((3,), 'prefetch')]
+  [PASS] retained block delivered without a new read
+
+--- 场景 D：控制台与文档可访问 ---
   [PASS] GET / (console) 200
   [PASS] GET /docs 200
   [PASS] GET /openapi.json 200
 
-=== ALL 45 CHECKS PASSED ===
+=== ALL 58 CHECKS PASSED ===

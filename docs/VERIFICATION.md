@@ -1,78 +1,65 @@
 # 交付核对与实测记录
 
-日期：2026-12-01　工作区：`/workspace`（git 初始提交为空树 `a897b10`，本次全部为新增文件）
+日期：2026-12-02　工作区：`/workspace`
 
-## 1. 交付物清单
+## 1. 本次改动清单
 
 | 路径 | 说明 |
 | --- | --- |
-| `app/engine.py` | 预读引擎：读点推进、两块窗口、块号合并、跳读保留/丢弃、容量不变量、世代复位 |
-| `app/blocks.py` | `FileSource`（O_RDONLY + pread）、`PatternSource`、`InstrumentedBackend`（计数/日志/闸门挂钩） |
-| `app/gate.py` | 一次性闸门：暂停/放行一笔（可指定块）预读 |
-| `app/main.py` | FastAPI 路由、错误形态、lifespan、控制台挂载 |
-| `app/schemas.py` | 请求模型与校验 |
-| `app/static/index.html` | 中文浏览器控制台（暂停/放行/取块/跳读/计数/日志） |
-| `sample-images/sample-disk.img` | 确定性样例镜像 32×4096=131072 B（`scripts/make_sample_image.py` 生成） |
-| `scripts/e2e_demo.py` | 对活体服务的 45 项断言实测脚本 |
-| `scripts/make_sample_image.py` | 样例镜像生成器（与 `block_pattern` 单一事实源） |
-| `tests/` | 15 个 pytest（引擎 8 + API 7） |
-| `Dockerfile` / `docker-compose.yml` / `.dockerignore` | 容器化交付（非 root、只读挂载、healthcheck） |
-| `requirements.txt` / `requirements-dev.txt` / `pyproject.toml` | 依赖与 pytest 配置 |
-| `README.md` | 实现说明、API、试用步骤、结果与余项 |
-| `docs/e2e-run.txt` / `docs/pytest-run.txt` | 原始实测输出 |
+| `app/engine.py` | 新增 `ReadGroup`（一次读盘）与每块 `Entry`：相邻两块合成一次文件读取、窗口仍按两块计；`BlockReadError`；闸门感知的合并决策；短读/失败尾部处理；`file_reads`/`block_reads` 双计数；读点仅在成功交付后前进 |
+| `app/blocks.py` | `FileSource.read_range`（一次 `pread`，按镜像原长度截断，末块不补到 4 KiB 由上层处理）、`PatternSource.read_range`；`InstrumentedBackend.read_blocks`（相邻合并、逐块 `on_block` 交付、短读补读、失败拆单读）、日志新增 `file_read`/`blocks`/`count`/`delivered_bytes`/`failed_blocks` |
+| `app/gate.py` | 新增只读 `is_armed()` / `would_hold()`，供“闸门挂一块时不合并”的决策 |
+| `app/main.py` | `next` 响应新增 `coalesced_read`、`file_reads`；`/v1/read-log` 同时返回 `file_reads` 与 `block_reads`/`disk_reads`；读失败 502 `BLOCK_READ_FAILED`（读点不动）；seek/release/reset 带双计数 |
+| `app/static/index.html` | 主计数改为“文件读取调用数”，保留按块计数；新增合读次数/失败块；日志表新增覆盖块与交付字节 |
+| `tests/` | 24 个 pytest（新增 9 个：相邻合读、闸门拆分、短读、合读失败、跳读交错不补读、末块补零、API 双计数、HTTP 短读、HTTP 502） |
+| `scripts/e2e_demo.py` | 场景 A 按 `blocks` 统计并断言双计数；新增场景 C（合读短读 + 跳读交错，受控后端进程内） |
+| `README.md` / `docs/*.txt` | 同步说明与原始实测输出 |
 
 ## 2. 核对命令与结果
 
 | 核对项 | 命令 | 结果 |
 | --- | --- | --- |
-| 语法编译 | `python -m compileall -q app scripts tests` | `compileall OK` |
-| 单元/集成测试 | `python -m pytest -q` | **15 passed**（`docs/pytest-run.txt`） |
-| Compose 配置 | PyYAML 解析 `docker-compose.yml` + 挂载源存在性检查 | `docker-compose.yml: OK`，服务 `prefetch-api`，端口 `8000:8000`，挂载 `./sample-images:/data/images:ro`，源文件存在 |
-| 依赖锁定解析 | `pip install --dry-run -r requirements.txt` | 解析通过（fastapi 0.165.0 / uvicorn 0.55.0 及依赖齐备） |
-| 活体服务 | `IMAGE_PATH=$PWD/sample-images/sample-disk.img uvicorn app.main:app --host 127.0.0.1 --port 8000` | `/healthz` 200；`/docs` 200（标题“盘镜像顺序校验预读 API - Swagger UI”）；OpenAPI 列出 11 个路径；日志无异常栈 |
-| 端到端实测 | `python scripts/e2e_demo.py http://127.0.0.1:8000` | **ALL 45 CHECKS PASSED**（`docs/e2e-run.txt`，退出码 0） |
-| 手工 curl 流程 | reset / pause(空 body) / next / status / seek 20 / next / release / status | 全部符合预期（见 README §7.4） |
-
-> 说明：本沙箱无 Docker 二进制/daemon 且无 root，未能执行 `docker compose up --build`；
-> 已用 Python 3.11.2 + 与 `requirements.txt` 相同版本的依赖运行 Dockerfile 中同款
-> uvicorn 命令完成全部实测。Docker 路径为交付方在有 Docker 的环境执行
-> `docker compose up --build` 做最终验收。
+| 语法编译 | `python -m compileall -q app scripts tests` | 通过 |
+| 单元/集成测试 | `python -m pytest -q` | **24 passed**（`docs/pytest-run.txt`） |
+| Compose 配置 | `docker compose config`（v2.32.4 静态二进制） | 解析通过：服务 `prefetch-api`，端口 `8000:8000`，只读挂载 `./sample-images:/data/images:ro`，healthcheck 完整 |
+| Docker 实跑 | `dockerd`（静态二进制 27.5.1） | **无法执行**：非 root、无 unprivileged userns，`dockerd needs to be started with root privileges` |
+| 活体服务 | `IMAGE_PATH=.../sample-disk.img uvicorn app.main:app --port 8010` | `/healthz` 200；`/docs`、`/openapi.json`、`/` 200；日志无异常栈 |
+| 端到端实测 | `python scripts/e2e_demo.py http://127.0.0.1:8010` | **ALL 58 CHECKS PASSED**（`docs/e2e-run.txt`，退出码 0） |
 
 ## 3. 关键语义的实测证据
 
-1. **顺序取块并推进**：连续 `POST /v1/blocks/next` 返回块号 0,1,2,3…，
-   `pointer_before→pointer_after` 正确；耗尽 2 块的小镜像时第三次返回
-   `409 {"detail":{"code":"END_OF_IMAGE",...}}`（`test_seek_validation_and_eof`）。
-2. **预读复用、不重复读盘**：取块 0 后 settle，`disk_reads=3`（块 0 demand +
-   预读 1、2）；取块 1/2 均为 `prefetch-ready`；消费 0..3 后读盘日志块序列
-   `[0,1,2,3,4,5]` 且每块恰好 1 次。引擎级测试对 16 块镜像顺序取完，
-   `sorted(read_indices)==list(range(16))`、`read_count==16`。
-3. **容量 ≤ 2**：64 块慢盘（每读 2 ms）+ 后台 0.5 ms 采样，采样最大值 ≤ 2，
-   引擎记录 `max_occupancy_observed==2`；HTTP 全流程各时刻 `active_count<=2`。
-4. **跳读保留新范围内预读**：窗口 {1,2} 就绪后 `seek(2)` →
-   `retained_blocks=[2]`、`discarded_blocks=[1]`、`started_prefetch=[3]`；
-   随后取块 2 仍为 `prefetch` 且块 2 读盘计数仍为 1。
-5. **范围外晚到丢弃**：HTTP 场景武装 `block=1`，块 1 被闸门暂停（
-   `paused_block=1, inflight=[1]`）、块 2 已 `ready`；`seek(16)` →
-   `discarded=[1,2]`；放行块 1 后 `late_discarded_results=1`，块 2 计
-   `dropped_ready_blocks=1`。引擎级脚本后端把块 1、2 的读事件按住，
-   seek(16) 后 `next(16)` 在旧 hold 未释放时返回（断言 <3 s，实测毫秒级），
-   释放后 `late_discarded==2`。
-6. **旧预读未结束不挡新首块**：E2E 中跳后取块 16 耗时 **2.0 ms**，返回时
-   闸门状态仍为 `paused_block=1`；响应 `served_from=prefetch-ready`、
-   内容解出块号 16。
-7. **暂停/放行控制面**：指定块武装、空 body 武装（落在首个预读块）、
-   暂停中重复武装 → 409、无暂停时 release → `released=false`、reset 清零
-   并放行闸门，均有测试/实测覆盖。
-8. **只读镜像**：默认 Compose 与实测均使用 `sample-disk.img`，以
-   `O_RDONLY`/`pread` 打开，API 报告 `read_only=true`，Compose 挂载 `:ro`，
-   容器非 root 运行。
+1. **合读一次文件读取**：取块 0 后 settle，`ready=[1,2]` 且日志中
+   `file_read=N, blocks=[1,2], delivered_bytes=8192, kind=coalesced`；
+   `file_reads=2, block_reads=3`（`test_adjacent_window_blocks_share_one_file_read_but_two_entries`、
+   E2E 场景 A）。窗口 `active_count==2`，合读按两块计。
+2. **逐块交付 4 KiB**：上述 `next` 两次分别返回块 1、块 2，`block_size=4096`，
+   `coalesced_read=true`，内容解码回块号正确。
+3. **闸门挂一块、另一块先读**：`PrefetchGate.arm(2)` 后第二窗口块被 hold，块 1 已
+   ready 并可取出，块 2 仍 `paused_block=2`；日志显示相邻对**未合并**为两次单块读
+   （`test_gate_hold_on_one_block_does_not_block_its_neighbour`）。
+4. **短读先交付完整块**：合读 `(1,2)` 只返回 4096 字节时块 1 立即 ready，块 2 被单独
+   补读一次（reads=`[0,1,2,2]`）；块 1 不再重读（`test_short_merged_read_...`、
+   E2E 场景 C）。
+5. **跳读交错**：短读尾部仍被 hold 时 `seek(8)` → `discarded=[1,2]`；新窗口首块可取；
+   旧尾部放行后只计一次 `late_discarded`，且**没有为被弃置块发起补读**
+   （reads=`[0,1,2,2,8,9]`，场景 C）。
+6. **失败只在单读失败时报**：整个合读抛错 → 拆单块读；块 1 成功 ready、块 2 失败进入
+   `failed_blocks`；`next` 块 2 抛 `BlockReadError`，`pointer` 保持 2；HTTP 层为 502
+   `BLOCK_READ_FAILED`，连续两次失败后读点仍为 0，恢复后重试同块成功
+   （`test_failed_merged_call_...`、`test_block_read_failure_...`）。
+7. **末块按原长度**：`FileSource.read_range` 对 2 块 + 1000 字节的镜像只请求实际长度；
+   末块 `len==4096` 且 1000 字节之后全为 0（`test_last_partial_block_...`）。
+8. **双计数**：`GET /v1/read-log` 返回 `file_reads=2, block_reads=3, disk_reads=3,
+   coalesced_file_reads=1`，并与日志逐条 `blocks` 一致（`test_read_log_reports_...`）。
+9. **原有语义不回归**：顺序复用、占用 ≤ 2、部分重叠跳读、跳后首块秒回（E2E 实测
+   2.1 ms，旧块仍 paused）、晚到丢弃计数均保持通过。
 
 ## 4. 已知余项
 
-- Docker Compose 实机启动未在本沙箱执行（无 Docker/root）；文件与配置已静态核对，
-  应用已按容器同款命令实测。
-- 闸门为演示插桩，只作用于预读路径；不模拟真实介质错误/延迟（另有
-  `SAMPLE_DELAY_MS` 可加延迟）。
-- 单进程单会话、无鉴权；面向本地可信环境。
-- 控制台页面未做浏览器自动化点击，但其调用的接口全部经 HTTP/E2E 验证。
+- **未真正执行 `docker compose up --build`**：本沙箱无 root、无 user namespace，
+  dockerd 无法启动；`docker compose config` 已校验。请在有 Docker 的环境做最终验收，
+  并在 `/docs` 按 README §5 走一遍。
+- 短读/失败/跳读交错用受控测试后端（可截短、可失败、可 hold）验证；真实文件后端
+  不会按需短读，只有末块可用非整块镜像触发短读。
+- 合读上限为相邻两块（窗口本身最多两块），不跨窗口合并。
+- 单进程单会话、无鉴权；控制台未做浏览器点击自动化。

@@ -47,6 +47,97 @@ def block_index_from_b64(b64: str) -> int:
     return struct.unpack_from("<Q", raw, 16)[0]
 
 
+def run_coalesce_short_read_checks() -> None:
+    """In-process checks for merged short reads interleaved with seeks.
+
+    This exercises the engine directly (the live server's file backend
+    cannot be made to short-read on demand): a merged two-block read is
+    truncated to exactly one block, its missing tail is held, then a seek
+    abandons both blocks and the late tail result is discarded.
+    """
+    from app.blocks import BLOCK_SIZE
+
+    engine, backend = _in_process_pair()
+    backend.hold(2)  # hold the single-block backfill of the short-read tail
+    try:
+        engine.next_block()  # block 0 demand; merged (1,2) returns only block 1
+        _wait(lambda: engine.snapshot()["prefetch"]["ready_blocks"] == [1])
+        snap = engine.snapshot()
+        check("short merged call delivers the complete first block",
+              snap["prefetch"]["ready_blocks"] == [1]
+              and snap["prefetch"]["in_flight_blocks"] == [2],
+              str(snap["prefetch"]))
+        check("only the missing tail is re-read",
+              backend.read_indices().count(1) == 1
+              and backend.read_indices().count(2) == 2,
+              f"reads={backend.read_indices()}")
+
+        # Jump away while the tail backfill is still held.
+        info = engine.seek(8)
+        check("seek abandons the short-read tail", info["discarded_blocks"] == [1, 2],
+              str(info["discarded_blocks"]))
+        check("seek backfills nothing for the abandoned tail",
+              backend.read_indices().count(2) == 2,
+              f"reads={backend.read_indices()}")
+
+        # The new window's first block must be available while the old
+        # abandoned backfill is still held.
+        r8 = engine.next_block()
+        check("new window first block served while old tail is held",
+              r8["index"] == 8)
+        check("consumption still returns exactly 4 KiB",
+              len(r8["data"]) == BLOCK_SIZE)
+
+        backend.release(2)
+        _wait(lambda: engine.snapshot()["counters"]["late_discarded_results"] == 1)
+        counters = engine.snapshot()["counters"]
+        check("late short-read tail discarded exactly once",
+              counters["late_discarded_results"] == 1, str(counters))
+        check("abandoned block never triggers a补读",
+              backend.read_indices().count(2) == 2,
+              f"reads={backend.read_indices()}")
+    finally:
+        backend.release_all()
+        engine.shutdown()
+
+    # Jump into the old range after the short read: the completed block is
+    # retained/reused and is not read a second time.
+    engine2, backend2 = _in_process_pair()
+    try:
+        engine2.next_block()
+        _wait(lambda: engine2.snapshot()["prefetch"]["ready_blocks"] == [1, 2])
+        info = engine2.seek(2)
+        check("seek back retains the just-read block",
+              info["retained_blocks"] == [2], str(info["retained_blocks"]))
+        engine2.wait_idle(2)
+        check("interleaved seek did not duplicate a completed block",
+              backend2.read_indices().count(2) == 2, str(backend2.calls))
+        r2 = engine2.next_block()
+        check("retained block delivered without a new read",
+              r2["index"] == 2 and r2["reused_prefetch"] is True)
+    finally:
+        engine2.shutdown()
+
+
+def _in_process_pair(block_count: int = 32):
+    from app.blocks import BLOCK_SIZE
+    from app.engine import PrefetchEngine
+    from tests.helpers import ScriptedBackend
+
+    backend = ScriptedBackend(block_count=block_count)
+    backend.short_reads[1] = BLOCK_SIZE  # the merged (1,2) call returns block 1 only
+    return PrefetchEngine(backend), backend
+
+
+def _wait(predicate, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
 def main() -> int:
     print(f"=== E2E prefetch verification against {BASE} ===")
     with httpx.Client(base_url=BASE, timeout=15.0) as cli:
@@ -105,11 +196,16 @@ def main() -> int:
         check("block 3 reused from prefetch", r3["reused_prefetch"] is True)
         cli.post("/v1/control/wait-idle", json={"timeout": 5})
 
-        log = cli.get("/v1/read-log?limit=200").json()["log"]
-        seen = sorted(r["block"] for r in log)
+        log = cli.get("/v1/read-log?limit=200").json()
+        seen = sorted(b for r in log["log"] for b in r["blocks"])
         print(f"  read-log blocks: {seen}")
         check("each block read at most once so far",
               len(seen) == len(set(seen)) and seen == [0, 1, 2, 3, 4, 5], str(seen))
+        check("merged pair read counted as one file read",
+              log["file_reads"] == 5 and log["block_reads"] == 6,
+              f"file_reads={log['file_reads']} block_reads={log['block_reads']}")
+        check("adjacent blocks 1+2 shared one file read",
+              any(r["blocks"] == [1, 2] for r in log["log"]), str(log["log"]))
 
         # ----------------------------------------------------------------
         print("\n--- 场景 B：暂停一笔预读 -> 跳到旧范围外 -> 首块先于旧预读完成取到 ---")
@@ -181,17 +277,22 @@ def main() -> int:
         check("window occupancy <= 2", st["prefetch"]["active_count"] <= 2)
         check("pointer advanced to 17", st["pointer"] == 17)
 
-        log = cli.get("/v1/read-log?limit=200").json()["log"]
+        log = cli.get("/v1/read-log?limit=200").json()
         counts: dict[int, int] = {}
-        for rec in log:
-            counts[rec["block"]] = counts.get(rec["block"], 0) + 1
+        for rec in log["log"]:
+            for block in rec["blocks"]:
+                counts[block] = counts.get(block, 0) + 1
         print(f"  per-block read counts: {dict(sorted(counts.items()))}")
         for index in (0, 1, 2, 16, 17):
             check(f"block {index} read exactly once", counts.get(index) == 1,
                   f"count={counts.get(index)}")
 
         # ----------------------------------------------------------------
-        print("\n--- 场景 C：控制台与文档可访问 ---")
+        print("\n--- 场景 C：合读短读与跳读交错（本地受控后端，进程内） ---")
+        run_coalesce_short_read_checks()
+
+        # ----------------------------------------------------------------
+        print("\n--- 场景 D：控制台与文档可访问 ---")
         check("GET / (console) 200", cli.get("/").status_code == 200)
         check("GET /docs 200", cli.get("/docs").status_code == 200)
         check("GET /openapi.json 200", cli.get("/openapi.json").status_code == 200)

@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from .blocks import build_backend
-from .engine import ImageEOFError, PrefetchEngine
+from .engine import BlockReadError, ImageEOFError, PrefetchEngine
 from .gate import GateBusyError
 from .schemas import PauseRequest, SeekRequest, WaitIdleRequest
 
@@ -85,6 +85,8 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         return getattr(backend, "gate", None)
 
     def image_info(backend: Any) -> Dict[str, Any]:
+        stats = backend.stats() if callable(getattr(backend, "stats", None)) else {}
+        source = getattr(backend, "source", None)
         return {
             "backend": backend.__class__.__name__,
             "source": backend.label,
@@ -92,13 +94,33 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
             "read_only": bool(getattr(backend, "read_only", True)),
             "block_size": backend.block_size,
             "block_count": backend.block_count,
-            "size_bytes": backend.block_count * backend.block_size,
+            # Original image length: the final block may be shorter and is
+            # only zero-padded when delivered.
+            "size_bytes": getattr(
+                source, "size_bytes", backend.block_count * backend.block_size
+            ),
+            "padded_bytes": backend.block_count * backend.block_size,
             "disk_reads": backend.read_count(),
+            "file_reads": stats.get("file_reads", backend.read_count()),
             "image_path_env": os.environ.get("IMAGE_PATH", "").strip() or None,
+        }
+
+    def counters(backend: Any) -> Dict[str, int]:
+        stats = backend.stats() if callable(getattr(backend, "stats", None)) else {}
+        return {
+            "disk_reads": backend.read_count(),
+            "block_reads": backend.read_count(),
+            "file_reads": stats.get("file_reads", backend.read_count()),
+            "coalesced_file_reads": stats.get("coalesced_file_reads", 0),
         }
 
     def block_envelope(engine: PrefetchEngine, result: Dict[str, Any]) -> Dict[str, Any]:
         data: bytes = result["data"]
+        stats = (
+            engine.backend.stats()
+            if callable(getattr(engine.backend, "stats", None))
+            else {}
+        )
         return {
             "block_index": result["index"],
             "block_size": len(data),
@@ -106,10 +128,12 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
             "data_b64": base64.b64encode(data).decode("ascii"),
             "served_from": result["served_from"],
             "reused_prefetch": result["reused_prefetch"],
+            "coalesced_read": result.get("coalesced_read", False),
             "pointer_before": result["pointer_before"],
             "pointer_after": result["pointer_after"],
             "schedule_started": result.get("schedule_started", []),
             "disk_reads": engine.backend.read_count(),
+            "file_reads": stats.get("file_reads", engine.backend.read_count()),
             "status": result["status"],
         }
 
@@ -145,15 +169,36 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         snap["read_log"] = request.app.state.backend.read_log(log_limit)
         return snap
 
-    @app.get("/v1/read-log", tags=["engine"], summary="查看最近的实际读盘记录")
+    @app.get(
+        "/v1/read-log",
+        tags=["engine"],
+        summary="读盘调用与按块计数：实际文件读取次数 + 原有按块计数",
+    )
     def get_read_log(
         request: Request,
         limit: int = Query(default=50, ge=0, le=200),
     ) -> Dict[str, Any]:
         backend = request.app.state.backend
+        stats = (
+            backend.stats()
+            if callable(getattr(backend, "stats", None))
+            else {"file_reads": backend.read_count(), "block_reads": backend.read_count()}
+        )
+        log = backend.read_log(limit)
+        coalesced = sum(
+            1
+            for record in log
+            if record.get("merged") and record.get("status") == "done"
+        )
         return {
-            "disk_reads": backend.read_count(),
-            "log": backend.read_log(limit),
+            # The two counters side by side: actual file read calls versus
+            # the original per-4 KiB-block count.
+            "file_reads": stats["file_reads"],
+            "block_reads": stats["block_reads"],
+            "disk_reads": stats["block_reads"],  # compatibility alias
+            "coalesced_file_reads": stats.get("coalesced_file_reads", 0),
+            "log_coalesced_reads": coalesced,
+            "log": log,
         }
 
     @app.post(
@@ -175,6 +220,17 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
                     "block_count": exc.block_count,
                 },
             ) from exc
+        except BlockReadError as exc:
+            # The read point is unchanged: the verifier can retry this block.
+            raise HTTPException(
+                status_code=502,
+                detail={
+                    "code": "BLOCK_READ_FAILED",
+                    "message": str(exc),
+                    "block": exc.index,
+                    "pointer": engine.snapshot()["pointer"],
+                },
+            ) from exc
         return block_envelope(engine, result)
 
     @app.post("/v1/seek", tags=["verifier"], summary="把读点移到指定块（跳读并调和预读）")
@@ -192,7 +248,7 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
                 "discarded_blocks": info["discarded_blocks"],
                 "started_prefetch": info["started_prefetch"],
             },
-            "disk_reads": engine.backend.read_count(),
+            "counters": counters(request.app.state.backend),
             "gate": (gate_of(request.app.state.backend).status()
                      if gate_of(request.app.state.backend) is not None else None),
             "status": info["snapshot"],
@@ -236,6 +292,7 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         return {
             "released": released_block is not None,
             "released_block": released_block,
+            "counters": counters(request.app.state.backend),
             "gate": gate_state,
         }
 
@@ -270,6 +327,7 @@ def create_app(engine: Optional[PrefetchEngine] = None) -> FastAPI:
         return {
             "reset": True,
             "disk_reads": backend.read_count(),
+            "file_reads": counters(backend)["file_reads"],
             "gate": gate.status() if gate is not None else None,
             "status": engine.snapshot(),
         }

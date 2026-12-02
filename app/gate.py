@@ -97,6 +97,18 @@ class PrefetchGate:
             self._target = None
             return hold
 
+    def is_armed(self) -> bool:
+        """True while an arming has not yet claimed its hold."""
+        with self._lock:
+            return self._armed
+
+    def would_hold(self, index: int) -> bool:
+        """Whether a prefetch read of ``index`` would be paused if issued now."""
+        with self._lock:
+            if not self._armed:
+                return False
+            return self._target is None or self._target == index
+
     def release(self) -> dict:
         """Release the paused read and cancel any pending arming."""
         with self._lock:

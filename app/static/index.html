@@ -85,12 +85,15 @@
     <section class="card">
       <h2>实际读盘次数</h2>
       <div style="display:flex; align-items:baseline; gap:12px;">
-        <div class="big" id="diskReads">–</div>
-        <div class="hint">次 4 KiB 块读（引擎按块合并，重复取用不重复读盘）</div>
+        <div class="big" id="fileReads">–</div>
+        <div class="hint">次文件读取调用（相邻两块合读算 1 次）</div>
       </div>
+      <div class="stat"><span class="k">按块计数（4 KiB 块数）</span><span class="v" id="diskReads">–</span></div>
+      <div class="stat"><span class="k">合读次数</span><span class="v" id="coalesced">–</span></div>
       <div class="stat"><span class="k">已消费块</span><span class="v" id="consumed">–</span></div>
       <div class="stat"><span class="k">晚到丢弃</span><span class="v" id="lateDiscarded">–</span></div>
       <div class="stat"><span class="k">就绪即弃</span><span class="v" id="droppedReady">–</span></div>
+      <div class="stat"><span class="k">读取失败块</span><span class="v" id="failedBlocks">–</span></div>
       <div class="stat"><span class="k">预读峰值占用</span><span class="v" id="maxOcc">–</span></div>
       <div class="row" style="margin-top:12px;">
         <button class="secondary" onclick="resetSession()">重置会话</button>
@@ -144,11 +147,11 @@
 
     <!-- 读盘日志 -->
     <section class="card" style="grid-column: 1 / -1;">
-      <h2>实际读盘记录（最近 30 笔）</h2>
+      <h2>实际读盘记录（最近 30 次文件读取调用）</h2>
       <div class="logbox">
         <table>
-          <thead><tr><th>#</th><th>块</th><th>类型</th><th>状态</th><th>被闸门暂停</th><th>耗时 ms</th></tr></thead>
-          <tbody id="logBody"><tr><td colspan="6" class="hint">暂无记录</td></tr></tbody>
+          <thead><tr><th>读#</th><th>覆盖块</th><th>类型</th><th>状态</th><th>交付字节</th><th>被闸门暂停</th><th>耗时 ms</th></tr></thead>
+          <tbody id="logBody"><tr><td colspan="7" class="hint">暂无记录</td></tr></tbody>
         </table>
       </div>
     </section>
@@ -199,10 +202,14 @@ function hexPreview(b64, n) {
 async function refresh() {
   try {
     const s = await api('/v1/status?log_limit=30');
-    $('diskReads').textContent = s.counters.disk_reads;
-    $('consumed').textContent = s.counters.consumed_blocks;
-    $('lateDiscarded').textContent = s.counters.late_discarded_results;
-    $('droppedReady').textContent = s.counters.dropped_ready_blocks;
+    const c = s.counters;
+    $('fileReads').textContent = c.file_reads;
+    $('diskReads').textContent = `${c.block_reads} 块（兼容字段 disk_reads=${c.disk_reads}）`;
+    $('coalesced').textContent = `${c.coalesced_file_reads} 次（相邻两块合为一次读盘）`;
+    $('consumed').textContent = c.consumed_blocks;
+    $('lateDiscarded').textContent = c.late_discarded_results;
+    $('droppedReady').textContent = c.dropped_ready_blocks;
+    $('failedBlocks').textContent = c.failed_blocks ?? 0;
     $('maxOcc').textContent = `${s.prefetch.max_occupancy_observed} / ${s.prefetch.capacity}`;
     $('pointer').textContent = `${s.pointer} （下一块）`;
     $('imageInfo').textContent = `${s.block_count} 块 · ${(s.block_count*s.block_size/1024).toFixed(0)} KiB · ${s.image.source}`;
@@ -221,12 +228,14 @@ async function refresh() {
     $('gateDetail').textContent = g.hold_age_ms != null ? `已等待 ${g.hold_age_ms} ms` : '';
 
     const rows = (s.read_log || []).map(r => `<tr>
-      <td>${r.seq}</td><td>${r.block}</td>
-      <td>${r.kind === 'prefetch' ? '预读' : '按需'}</td>
-      <td>${r.status}${r.hold_timeout ? ' (超时放行)' : ''}</td>
+      <td>${r.file_read ?? r.seq}</td>
+      <td>${(r.blocks || [r.block]).join(', ')}${r.kind === 'coalesced' ? ' (合读)' : ''}</td>
+      <td>${r.kind === 'coalesced' ? '合读' : (r.kind === 'prefetch' ? '预读' : '按需')}</td>
+      <td>${r.status}${r.hold_timeout ? ' (超时放行)' : ''}${r.failed_blocks ? ' 失败:' + r.failed_blocks.join(',') : ''}</td>
+      <td>${r.delivered_bytes ?? '…'}</td>
       <td>${r.held ? '是' : '否'}</td>
       <td>${r.duration_ms ?? '…'}</td></tr>`).join('');
-    $('logBody').innerHTML = rows || '<tr><td colspan="6" class="hint">暂无记录</td></tr>';
+    $('logBody').innerHTML = rows || '<tr><td colspan="7" class="hint">暂无记录</td></tr>';
   } catch (e) { /* polling errors are non-fatal */ }
 }
 
@@ -240,9 +249,10 @@ async function nextBlock() {
 读点: ${r.pointer_before} → ${r.pointer_after}
 SHA-256: ${r.sha256}
 前 64 字节(hex): ${hexPreview(r.data_b64, 64)}
-本次后读盘次数: ${r.disk_reads}
+本块合读来源: ${r.coalesced_read ? '是（相邻块合为一次文件读取）' : '否'}
+本次后文件读取: ${r.file_reads} 次 · 按块计数: ${r.disk_reads} 块
 调度新预读: [${(r.schedule_started||[]).join(', ')}]</pre>`;
-    toast(`已取块 ${r.block_index}（${r.served_from}），读盘累计 ${r.disk_reads}`);
+    toast(`已取块 ${r.block_index}（${r.served_from}），文件读取 ${r.file_reads} 次 / ${r.disk_reads} 块`);
     await refresh();
   } catch (e) { toast('取块失败: ' + e.message, true); }
 }
@@ -259,7 +269,7 @@ async function seekTo() {
 保留新范围内预读: [${r.seek.retained_blocks.join(', ')}]
 放弃范围外预读:   [${r.seek.discarded_blocks.join(', ')}]
 新启动预读:       [${r.seek.started_prefetch.join(', ')}]
-当前读盘次数: ${r.disk_reads}</pre>`;
+当前文件读取: ${r.counters.file_reads} 次 · 按块计数: ${r.counters.block_reads} 块</pre>`;
     toast(`已跳到块 ${v}：保留 [${r.seek.retained_blocks}]，丢弃 [${r.seek.discarded_blocks}]`);
     await refresh();
   } catch (e) { toast('跳转失败: ' + e.message, true); }
